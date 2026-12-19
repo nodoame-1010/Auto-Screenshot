@@ -1,206 +1,277 @@
-import pyautogui
+import json
+import sys
+import threading
 import time
 import tkinter as tk
-from tkinter import filedialog
-import json
 from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 
-# 保存先をエクスプローラーのフォルダ選択画面で指定
-folder_root = tk.Tk()
-folder_root.withdraw()
-folder_root.attributes("-topmost", True)
-try:
-    selected_folder = filedialog.askdirectory(
-        parent=folder_root,
-        title="スクリーンショットの保存先を選択してください",
-        initialdir=str(Path.home()),
-        mustexist=True,
-    )
-finally:
-    folder_root.destroy()
+import pyautogui
 
-if not selected_folder:
-    print("保存先が選択されなかったため、終了します")
-    raise SystemExit
+APP_NAME = "AutoScreenshot"
+CONFIG = Path.home() / ".autoscreenshot_gui.json"
+pyautogui.FAILSAFE = True
 
-save_folder = Path(selected_folder)
-print(f"保存先：{save_folder}")
 
-# 座標の保存ファイル
-config_file = Path(__file__).resolve().with_name("screenshot_config.json")
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("AutoScreenshot | スライド自動撮影")
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        window_w = min(720, max(440, screen_w - 80))
+        window_h = min(660, max(420, screen_h - 120))
+        self.root.geometry(f"{window_w}x{window_h}")
+        self.root.minsize(min(560, window_w), min(500, window_h))
+        self.stop_event = threading.Event()
+        self.running = False
+        self.positions = None
+        self.config_data = self.load_config()
+        self.pages = tk.StringVar(value="3")
+        self.page_key = tk.StringVar(value="down")
+        self.folder = tk.StringVar(value=self.config_data.get("folder", str(Path.home() / "Pictures")))
+        self.reuse = tk.BooleanVar(value=bool(self.config_data.get("positions")))
+        self.status = tk.StringVar(value="準備完了")
+        self.progress = tk.StringVar(value="0 / 0 枚")
+        self.build()
+        self.update_coordinates()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
-# 撮影ページ数を入力
-while True:
-    try:
-        pages = int(input("撮影するページ数を入力してください："))
+    def load_config(self):
+        try:
+            data = json.loads(CONFIG.read_text(encoding="utf-8"))
+            p = data.get("positions")
+            if not (isinstance(p, list) and len(p) == 2 and all(isinstance(a, list) and len(a) == 2 and all(type(v) is int for v in a) for a in p)):
+                data.pop("positions", None)
+            return data
+        except (OSError, ValueError, TypeError):
+            return {}
 
-        if pages > 0:
-            break
+    def save_config(self):
+        try:
+            CONFIG.write_text(json.dumps(self.config_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            self.status.set(f"設定保存に失敗: {exc}")
+
+    def build(self):
+        frame = ttk.Frame(self.root, padding=22)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="スライド自動スクリーンショット", font=("Yu Gothic UI", 16, "bold")).pack(anchor="w", pady=(0, 16))
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=5)
+        ttk.Label(row, text="撮影ページ数", width=15).pack(side="left")
+        ttk.Entry(row, textvariable=self.pages, width=10).pack(side="left")
+        ttk.Label(row, text="枚（1～9999）").pack(side="left", padx=8)
+        key_row = ttk.Frame(frame)
+        key_row.pack(fill="x", pady=5)
+        ttk.Label(key_row, text="ページ送りキー", width=15).pack(side="left")
+        ttk.Radiobutton(key_row, text="↓ 下矢印", variable=self.page_key, value="down").pack(side="left", padx=(0, 16))
+        ttk.Radiobutton(key_row, text="→ 右矢印", variable=self.page_key, value="right").pack(side="left")
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=10)
+        ttk.Label(row, text="保存先", width=9).pack(side="left")
+        ttk.Entry(row, textvariable=self.folder).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.browse_btn = ttk.Button(row, text="参照", command=self.browse)
+        self.browse_btn.pack(side="left")
+        ttk.Separator(frame).pack(fill="x", pady=12)
+        ttk.Label(frame, text="撮影範囲", font=("Yu Gothic UI", 11, "bold")).pack(anchor="w")
+        self.coord_label = ttk.Label(frame, text="未設定")
+        self.coord_label.pack(anchor="w", pady=7)
+        self.reuse_check = ttk.Checkbutton(frame, text="保存済みの座標を使用する", variable=self.reuse, command=self.update_coordinates)
+        self.reuse_check.pack(anchor="w", pady=3)
+        self.select_btn = ttk.Button(frame, text="画面上の2点をクリックして指定", command=self.select_coordinates)
+        self.select_btn.pack(anchor="w", pady=6)
+        ttk.Label(frame, text="1枚目: 10秒待機  /  ページ送り後: 1秒待機  /  選択した矢印キーで移動", foreground="#555555", wraplength=570).pack(anchor="w", pady=10)
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=9)
+        self.start_btn = ttk.Button(actions, text="▶ 撮影開始", command=self.start)
+        self.start_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.stop_btn = ttk.Button(actions, text="■ 停止", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", fill="x", expand=True)
+        ttk.Label(frame, textvariable=self.status, wraplength=470).pack(anchor="w", pady=(10, 4))
+        ttk.Label(frame, textvariable=self.progress).pack(anchor="w")
+        ttk.Label(frame, text="撮影開始後、EdgeのPDF画面をクリックして操作対象にしてください。\n緊急停止: マウスを画面左上へ移動。", foreground="#555555", justify="left").pack(anchor="w", pady=(12, 0))
+
+    def browse(self):
+        chosen = filedialog.askdirectory(parent=self.root, title="保存先フォルダを選択", initialdir=self.folder.get() if Path(self.folder.get()).is_dir() else str(Path.home()))
+        if chosen:
+            self.folder.set(chosen)
+
+    def update_coordinates(self):
+        p = self.config_data.get("positions")
+        if p:
+            self.coord_label.config(text=f"保存済み: {tuple(p[0])} → {tuple(p[1])}" + ("（使用）" if self.reuse.get() else "（未使用）"))
+        elif self.positions:
+            self.coord_label.config(text=f"今回指定: {self.positions[0]} → {self.positions[1]}")
         else:
-            print("1以上の数字を入力してください")
+            self.coord_label.config(text="未設定：2点をクリックして指定してください")
 
-    except ValueError:
-        print("整数を入力してください")
+    def select_coordinates(self):
+        if self.running:
+            return
+        self.root.withdraw()
+        overlay = tk.Toplevel(self.root)
+        overlay.attributes("-fullscreen", True)
+        overlay.attributes("-topmost", True)
+        overlay.attributes("-alpha", 0.25)
+        overlay.configure(bg="gray")
 
-
-# 前回の座標を読み込む
-positions = []
-use_previous = False
-
-if config_file.exists():
-
-    try:
-        with open(config_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        previous_positions = data["positions"]
-        if not isinstance(previous_positions, list):
-            raise ValueError("座標データが不正です")
-
-        if (
-            len(previous_positions) != 2
-            or any(
-                not isinstance(p, (list, tuple))
-                or len(p) != 2
-                or any(type(v) is not int for v in p)
-                for p in previous_positions
-            )
-        ):
-            raise ValueError("座標データが不正です")
-
-        print("\n前回の座標")
-        print(f"左上：{tuple(previous_positions[0])}")
-        print(f"右下：{tuple(previous_positions[1])}")
-
-        while True:
-            answer = input(
-                "\n前回の座標を使いますか？(y/n)："
-            ).strip().lower()
-
-            if answer == "y":
-                positions = previous_positions
-                use_previous = True
-                break
-
-            elif answer == "n":
-                break
-
-            else:
-                print("y または n を入力してください")
-
-    except (OSError, ValueError, KeyError, TypeError):
-        print("前回の座標を読み込めませんでした")
-        print("新しく座標を指定してください")
-
-
-# 新しく座標を指定する場合
-if not use_previous:
-
-    # 座標指定用ウィンドウ
-    root = tk.Tk()
-    root.bind("<Escape>", lambda event: root.destroy())
-    root.attributes("-fullscreen", True)
-    root.attributes("-alpha", 0.25)
-    root.attributes("-topmost", True)
-
-    root.configure(bg="gray")
-    root.config(cursor="crosshair")
-
-    def get_position(event):
-        x = event.x_root
-        y = event.y_root
-
-        positions.append((x, y))
-
-        print(f"座標取得：({x}, {y})")
-
-        if len(positions) == 1:
-            print("次にスライドの右下をクリックしてください")
-
-        elif len(positions) == 2:
-            root.destroy()
-
-    root.bind("<Button-1>", get_position)
-
-    print("\nスライドの左上をクリックしてください")
-    root.mainloop()
-
-    if len(positions) != 2:
-        print("座標指定が完了しませんでした")
-        raise SystemExit
-
-
-# 座標取得
-x1, y1 = positions[0]
-x2, y2 = positions[1]
-
-# 撮影範囲
-x = min(x1, x2)
-y = min(y1, y2)
-
-width = abs(x2 - x1)
-height = abs(y2 - y1)
-
-if width == 0 or height == 0:
-    print("撮影範囲が正しくありません")
-    raise SystemExit
-
-print("\n撮影範囲")
-print(f"左上：({x}, {y})")
-print(f"幅：{width}")
-print(f"高さ：{height}")
-
-
-# 新しく指定した座標を保存
-if not use_previous:
-
-    data = {
-        "positions": [
-            [x, y],
-            [x + width, y + height]
-        ]
-    }
-
-    try:
-        with open(config_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4)
-        print("新しい座標を保存しました")
-    except OSError as e:
-        print(f"座標を保存できませんでした：{e}")
-
-else:
-    print("前回の座標を使用します")
-
-
-# 1枚目の撮影前に10秒待機
-print("\n10秒後に撮影を開始します")
-time.sleep(10)
-
-
-# 自動スクショ開始
-try:
-    for i in range(pages):
-
-        # スクショ撮影
-        img = pyautogui.screenshot(
-            region=(x, y, width, height)
+        canvas = tk.Canvas(
+            overlay, bg="gray", highlightthickness=0,
+            cursor="crosshair"
         )
+        canvas.pack(fill="both", expand=True)
+        points = []
+        rectangle = None
 
-        # 指定フォルダに保存
-        img.save(save_folder / f"slide_{i+1:03}.png")
+        def click(event):
+            nonlocal rectangle
+            point = (event.x_root, event.y_root)
+            points.append(point)
+            if len(points) == 1:
+                # Canvas coordinates are relative to the overlay, not the screen.
+                rectangle = canvas.create_rectangle(
+                    event.x, event.y, event.x, event.y,
+                    outline="red", width=3, dash=(8, 5)
+                )
+            elif len(points) == 2:
+                overlay.destroy()
 
-        print(f"{i+1}/{pages} ページ保存完了")
+        def move(event):
+            if len(points) == 1 and rectangle is not None:
+                x1, y1 = points[0]
+                canvas.coords(
+                    rectangle,
+                    x1 - canvas.winfo_rootx(),
+                    y1 - canvas.winfo_rooty(),
+                    event.x, event.y
+                )
 
-        # ↓キーで次のページへ
-        if i < pages - 1:
-            pyautogui.press("down")
+        canvas.bind("<Button-1>", click)
+        canvas.bind("<Motion>", move)
+        overlay.bind("<Escape>", lambda event: overlay.destroy())
+        overlay.focus_force()
+        self.root.wait_window(overlay)
+        self.root.deiconify()
+        self.root.lift()
+        if len(points) == 2:
+            x1, y1 = points[0]
+            x2, y2 = points[1]
+            if x1 == x2 or y1 == y2:
+                messagebox.showerror("座標エラー", "幅と高さが0にならない2点を選択してください。")
+                return
+            self.positions = [[min(x1, x2), min(y1, y2)], [max(x1, x2), max(y1, y2)]]
+            self.config_data["positions"] = self.positions
+            self.reuse.set(True)
+            self.save_config()
+            self.update_coordinates()
+            self.status.set("撮影範囲を保存しました")
+        else:
+            self.status.set("座標指定をキャンセルしました")
 
-            # 次のページが表示されるまで3秒待機
-            time.sleep(3)
+    def start(self):
+        if self.running:
+            return
+        try:
+            count = int(self.pages.get().strip())
+            if not 1 <= count <= 9999:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("入力エラー", "ページ数は1～9999の整数で入力してください。")
+            return
+        folder = Path(self.folder.get().strip())
+        if not folder.is_dir():
+            messagebox.showerror("保存先エラー", "存在する保存先フォルダを指定してください。")
+            return
+        points = self.config_data.get("positions") if self.reuse.get() else self.positions
+        if not points:
+            messagebox.showerror("座標エラー", "撮影範囲を指定するか、保存済みの座標を使用してください。")
+            return
+        x, y = points[0]
+        width, height = points[1][0] - x, points[1][1] - y
+        sw, sh = pyautogui.size()
+        if width <= 0 or height <= 0 or x < 0 or y < 0 or x + width > sw or y + height > sh:
+            messagebox.showerror("座標エラー", "撮影範囲が現在のメイン画面からはみ出しています。再指定してください。")
+            return
+        if any((folder / f"slide_{i:03}.png").exists() for i in range(1, count + 1)):
+            if not messagebox.askyesno("上書き確認", "同名の画像があります。上書きして続行しますか？"):
+                return
+        self.config_data["folder"] = str(folder)
+        self.save_config()
+        self.running = True
+        self.stop_event.clear()
+        self.start_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.select_btn.config(state="disabled")
+        self.browse_btn.config(state="disabled")
+        self.progress.set(f"0 / {count} 枚")
+        threading.Thread(target=self.capture, args=(count, folder, (x, y, width, height), self.page_key.get()), daemon=True).start()
 
-except KeyboardInterrupt:
-    print("\n撮影を中断しました")
-except (OSError, pyautogui.FailSafeException) as e:
-    print(f"\n撮影中にエラーが発生しました：{e}")
-else:
-    print("\nすべての撮影が完了しました")
+    def ui(self, function):
+        try:
+            self.root.after(0, function)
+        except RuntimeError:
+            pass
+
+    def wait(self, seconds, label):
+        for remaining in range(seconds, 0, -1):
+            if self.stop_event.is_set():
+                return False
+            self.ui(lambda r=remaining: self.status.set(f"{label}: あと{r}秒"))
+            if self.stop_event.wait(1):
+                return False
+        return not self.stop_event.is_set()
+
+    def capture(self, count, folder, region, page_key):
+        completed = 0
+        result = "撮影を停止しました"
+        try:
+            if not self.wait(10, "最初の撮影まで"):
+                return
+            for i in range(count):
+                if self.stop_event.is_set():
+                    break
+                image = pyautogui.screenshot(region=region)
+                image.save(folder / f"slide_{i+1:03}.png")
+                completed += 1
+                self.ui(lambda n=completed: self.progress.set(f"{n} / {count} 枚"))
+                if i < count - 1:
+                    pyautogui.press(page_key)
+                    if not self.wait(1, "次の撮影まで"):
+                        break
+            if completed == count:
+                result = f"撮影完了: {completed}枚を保存しました"
+        except (OSError, pyautogui.FailSafeException, Exception) as exc:
+            result = f"エラー: {exc}"
+        finally:
+            self.ui(lambda message=result, success=(completed == count and result.startswith("撮影完了")): self.finish(message, success))
+
+    def finish(self, result, success=False):
+        self.running = False
+        self.status.set(result)
+        self.start_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+        self.select_btn.config(state="normal")
+        self.browse_btn.config(state="normal")
+        if success:
+            # 撮影完了時だけアプリを前面に戻す
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(500, lambda: self.root.attributes("-topmost", False))
+            self.root.focus_force()
+
+    def stop(self):
+        self.stop_event.set()
+        self.status.set("停止処理中...")
+
+    def close(self):
+        if self.running:
+            self.stop_event.set()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()

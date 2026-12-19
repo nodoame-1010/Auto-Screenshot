@@ -1,4 +1,5 @@
 import json
+import math
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ class App:
         self.positions = None
         self.config_data = self.load_config()
         self.pages = tk.StringVar(value="3")
+        self.page_delay = tk.StringVar(value="1")
         self.page_key = tk.StringVar(value="down")
         self.folder = tk.StringVar(value=self.config_data.get("folder", str(Path.home() / "Pictures")))
         self.reuse = tk.BooleanVar(value=bool(self.config_data.get("positions")))
@@ -62,6 +64,11 @@ class App:
         ttk.Label(row, text="撮影ページ数", width=15).pack(side="left")
         ttk.Entry(row, textvariable=self.pages, width=10).pack(side="left")
         ttk.Label(row, text="枚（1～9999）").pack(side="left", padx=8)
+        delay_row = ttk.Frame(frame)
+        delay_row.pack(fill="x", pady=5)
+        ttk.Label(delay_row, text="2枚目以降の待機", width=15).pack(side="left")
+        ttk.Entry(delay_row, textvariable=self.page_delay, width=10).pack(side="left")
+        ttk.Label(delay_row, text="秒（0.1～60）").pack(side="left", padx=8)
         key_row = ttk.Frame(frame)
         key_row.pack(fill="x", pady=5)
         ttk.Label(key_row, text="ページ送りキー", width=15).pack(side="left")
@@ -81,7 +88,7 @@ class App:
         self.reuse_check.pack(anchor="w", pady=3)
         self.select_btn = ttk.Button(frame, text="画面上の2点をクリックして指定", command=self.select_coordinates)
         self.select_btn.pack(anchor="w", pady=6)
-        ttk.Label(frame, text="1枚目: 10秒待機  /  ページ送り後: 1秒待機  /  選択した矢印キーで移動", foreground="#555555", wraplength=570).pack(anchor="w", pady=10)
+        ttk.Label(frame, text="1枚目: 10秒待機  /  ページ送り後: 指定秒数待機  /  選択した矢印キーで移動", foreground="#555555", wraplength=570).pack(anchor="w", pady=10)
         actions = ttk.Frame(frame)
         actions.pack(fill="x", pady=9)
         self.start_btn = ttk.Button(actions, text="▶ 撮影開始", command=self.start)
@@ -179,6 +186,13 @@ class App:
         except ValueError:
             messagebox.showerror("入力エラー", "ページ数は1～9999の整数で入力してください。")
             return
+        try:
+            delay = float(self.page_delay.get().strip())
+            if not math.isfinite(delay) or not 0.1 <= delay <= 60:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("入力エラー", "2枚目以降の待機時間は0.1～60秒で入力してください。")
+            return
         folder = Path(self.folder.get().strip())
         if not folder.is_dir():
             messagebox.showerror("保存先エラー", "存在する保存先フォルダを指定してください。")
@@ -205,7 +219,7 @@ class App:
         self.select_btn.config(state="disabled")
         self.browse_btn.config(state="disabled")
         self.progress.set(f"0 / {count} 枚")
-        threading.Thread(target=self.capture, args=(count, folder, (x, y, width, height), self.page_key.get()), daemon=True).start()
+        threading.Thread(target=self.capture, args=(count, folder, (x, y, width, height), self.page_key.get(), delay), daemon=True).start()
 
     def ui(self, function):
         try:
@@ -214,15 +228,18 @@ class App:
             pass
 
     def wait(self, seconds, label):
-        for remaining in range(seconds, 0, -1):
+        remaining = seconds
+        while remaining > 0:
             if self.stop_event.is_set():
                 return False
-            self.ui(lambda r=remaining: self.status.set(f"{label}: あと{r}秒"))
-            if self.stop_event.wait(1):
+            self.ui(lambda r=remaining: self.status.set(f"{label}: あと{r:.1f}秒"))
+            step = min(0.1, remaining)
+            if self.stop_event.wait(step):
                 return False
+            remaining -= step
         return not self.stop_event.is_set()
 
-    def capture(self, count, folder, region, page_key):
+    def capture(self, count, folder, region, page_key, delay):
         completed = 0
         result = "撮影を停止しました"
         try:
@@ -237,7 +254,7 @@ class App:
                 self.ui(lambda n=completed: self.progress.set(f"{n} / {count} 枚"))
                 if i < count - 1:
                     pyautogui.press(page_key)
-                    if not self.wait(1, "次の撮影まで"):
+                    if not self.wait(delay, "次の撮影まで"):
                         break
             if completed == count:
                 result = f"撮影完了: {completed}枚を保存しました"

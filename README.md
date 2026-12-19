@@ -17,6 +17,7 @@ python auto_screenshot.py
 GUI画面「AutoScreenshot | スライド自動撮影」が表示されます。
 
 ### 2. アプリ画面の操作
+<img src="image/1.png" width="350">
 
 #### ■ 撮影ページ数
 撮影したいページ数を入力します（1～9999枚）。最初は3枚程度で動作確認することをおすすめします。
